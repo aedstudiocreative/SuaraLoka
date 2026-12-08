@@ -1,0 +1,701 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Radio,
+  Search,
+  Waves,
+  Send,
+  Mic,
+  MicOff,
+  Usb,
+  WifiOff,
+  Volume2,
+  Play,
+  Square,
+  Signal,
+} from 'lucide-react';
+import {
+  OfflineRadioEngine,
+  RF_BAND_CHANNELS,
+  type DetectedRfSignal,
+  type OfflineRfMessage,
+  type RfBandId,
+} from '../lib/offlineRadioEngine';
+
+interface OfflineRadioViewProps {
+  callsign: string;
+  isOffline: boolean;
+  onArchiveRfPacket: (packet: OfflineRfMessage) => void;
+}
+
+export const OfflineRadioView: React.FC<OfflineRadioViewProps> = ({
+  callsign,
+  isOffline,
+  onArchiveRfPacket,
+}) => {
+  const engineRef = useRef<OfflineRadioEngine | null>(null);
+  if (!engineRef.current) {
+    engineRef.current = new OfflineRadioEngine();
+  }
+  const engine = engineRef.current;
+
+  const [selectedBand, setSelectedBand] = useState<RfBandId>('pmr446');
+  const [tunedFreqMhz, setTunedFreqMhz] = useState<string>('446.00625');
+  const [customFreqInput, setCustomFreqInput] = useState<string>('446.00625');
+  const [isScanning, setIsScanning] = useState(false);
+  const [scanSpeedMs, setScanSpeedMs] = useState<number>(220);
+  const [squelchDb, setSquelchDb] = useState<number>(-48);
+  const [rfMonitorMic, setRfMonitorMic] = useState(false);
+  const [beaconActive, setBeaconActive] = useState(false);
+  const [playAcousticFsk, setPlayAcousticFsk] = useState(true);
+  const [serialConnected, setSerialConnected] = useState(false);
+  const [serialStatusText, setSerialStatusText] = useState<string | null>(null);
+
+  const [liveDbFs, setLiveDbFs] = useState<number>(-96);
+  const [livePeakHz, setLivePeakHz] = useState<number>(0);
+  const [detectedSignals, setDetectedSignals] = useState<Record<string, DetectedRfSignal>>({});
+  const [rfMessages, setRfMessages] = useState<OfflineRfMessage[]>([]);
+  const [txText, setTxText] = useState('');
+  const [micError, setMicError] = useState<string | null>(null);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const tunedFreqRef = useRef(tunedFreqMhz);
+  tunedFreqRef.current = tunedFreqMhz;
+
+  const bandChannels = useMemo(
+    () => RF_BAND_CHANNELS.filter((c) => c.band === selectedBand),
+    [selectedBand]
+  );
+
+  // Wire callbacks from OfflineRadioEngine
+  useEffect(() => {
+    engine.setCallbacks(
+      (packet) => {
+        setRfMessages((prev) => [packet, ...prev].slice(0, 80));
+        onArchiveRfPacket(packet);
+      },
+      (freqMhz, senderCallsign, rssiDbm) => {
+        const preset = RF_BAND_CHANNELS.find((c) => c.freqMhz === freqMhz);
+        setDetectedSignals((prev) => ({
+          ...prev,
+          [freqMhz]: {
+            freqMhz,
+            label: preset?.label || `Frekuensi ${freqMhz}`,
+            rssiDbm,
+            snrDb: Math.max(4, Math.round(96 + rssiDbm)),
+            source: 'Offline Mesh',
+            modulation: 'FM / AFSK',
+            callsign: senderCallsign,
+            lastSeenAt: Date.now(),
+            activeNow: true,
+          },
+        }));
+      }
+    );
+  }, [engine, onArchiveRfPacket]);
+
+  // Periodic active carrier decay
+  useEffect(() => {
+    const t = setInterval(() => {
+      const now = Date.now();
+      setDetectedSignals((prev) => {
+        let changed = false;
+        const next: Record<string, DetectedRfSignal> = {};
+        for (const [k, sig] of Object.entries(prev) as Array<[string, DetectedRfSignal]>) {
+          const stillActive = now - sig.lastSeenAt < 4500;
+          if (sig.activeNow !== stillActive) changed = true;
+          next[k] = { ...sig, activeNow: stillActive };
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  // Beacon transmitter loop (allows another offline device/tab scanning to detect this frequency)
+  useEffect(() => {
+    if (!beaconActive) return;
+    engine.broadcastCarrierBeacon(tunedFreqMhz, callsign);
+    const t = setInterval(() => {
+      engine.broadcastCarrierBeacon(tunedFreqRef.current, callsign);
+    }, 1200);
+    return () => clearInterval(t);
+  }, [beaconActive, tunedFreqMhz, callsign, engine]);
+
+  // Frequency Scanner loop
+  useEffect(() => {
+    if (!isScanning) return;
+    let idx = Math.max(
+      0,
+      bandChannels.findIndex((c) => c.freqMhz === tunedFreqRef.current)
+    );
+
+    const timer = setInterval(() => {
+      idx = (idx + 1) % bandChannels.length;
+      const nextCh = bandChannels[idx];
+      setTunedFreqMhz(nextCh.freqMhz);
+      setCustomFreqInput(nextCh.freqMhz);
+
+      if (serialConnected) {
+        engine.writeSerialCommand(`AT+FREQ=${nextCh.freqMhz}\n`);
+      }
+
+      // If an active mesh signal exists on this frequency, pause scan briefly or lock
+      const known = detectedSignals[nextCh.freqMhz];
+      if (known && known.activeNow) {
+        setIsScanning(false);
+      }
+    }, scanSpeedMs);
+
+    return () => clearInterval(timer);
+  }, [isScanning, bandChannels, scanSpeedMs, serialConnected, engine, detectedSignals]);
+
+  // Live Web Audio RF Spectrum Renderer & Carrier Detector
+  useEffect(() => {
+    let rafId = 0;
+    let lastMeasure = 0;
+
+    const draw = (now: number) => {
+      const canvas = canvasRef.current;
+      const sample = engine.sampleAudioSpectrum();
+
+      if (now - lastMeasure > 110 && rfMonitorMic) {
+        lastMeasure = now;
+        setLiveDbFs(sample.dbFs);
+        setLivePeakHz(sample.peakHz);
+
+        if (sample.dbFs > squelchDb) {
+          const freq = tunedFreqRef.current;
+          const preset = RF_BAND_CHANNELS.find((c) => c.freqMhz === freq);
+          setDetectedSignals((prev) => ({
+            ...prev,
+            [freq]: {
+              freqMhz: freq,
+              label: preset?.label || `RF ${freq}`,
+              rssiDbm: sample.dbFs,
+              snrDb: Math.max(2, sample.dbFs - squelchDb),
+              source: 'RF Audio/Mic',
+              modulation: sample.peakHz > 0 ? `FM (${sample.peakHz} Hz)` : 'FM Carrier',
+              callsign: 'Sinyal Audio Masuk',
+              lastSeenAt: Date.now(),
+              activeNow: true,
+            },
+          }));
+          if (isScanning) {
+            setIsScanning(false);
+          }
+        }
+      }
+
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const w = canvas.width;
+          const h = canvas.height;
+          ctx.clearRect(0, 0, w, h);
+          const isDark = document.documentElement.classList.contains('dark');
+
+          // Grid lines
+          ctx.strokeStyle = isDark ? 'rgba(148,163,184,0.12)' : 'rgba(100,116,139,0.15)';
+          ctx.lineWidth = 1;
+          for (let y = 1; y < 4; y++) {
+            ctx.beginPath();
+            ctx.moveTo(0, (h / 4) * y);
+            ctx.lineTo(w, (h / 4) * y);
+            ctx.stroke();
+          }
+
+          const bins = sample.bins;
+          const count = 64;
+          const step = bins.length > 0 ? Math.max(1, Math.floor(bins.length / 2 / count)) : 1;
+          const barW = Math.max(2, (w - (count - 1) * 2) / count);
+
+          for (let i = 0; i < count; i++) {
+            const val = bins.length > 0 ? bins[Math.min(i * step, bins.length - 1)] / 255 : 0;
+            const barH = Math.max(2, val * (h - 8));
+            const x = i * (barW + 2);
+            const y = h - barH;
+            const squelchOpen = sample.dbFs > squelchDb;
+
+            ctx.fillStyle = squelchOpen
+              ? '#f59e0b'
+              : isDark
+              ? 'rgba(56,189,248,0.45)'
+              : 'rgba(14,165,233,0.5)';
+            ctx.fillRect(x, y, barW, barH);
+          }
+        }
+      }
+      rafId = requestAnimationFrame(draw);
+    };
+
+    rafId = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(rafId);
+  }, [engine, rfMonitorMic, squelchDb, isScanning]);
+
+  useEffect(() => {
+    return () => engine.dispose();
+  }, [engine]);
+
+  const handleToggleMicMonitor = async () => {
+    setMicError(null);
+    if (rfMonitorMic) {
+      engine.stopAudioRfMonitor();
+      setRfMonitorMic(false);
+      setLiveDbFs(-96);
+      setLivePeakHz(0);
+    } else {
+      try {
+        await engine.startAudioRfMonitor();
+        setRfMonitorMic(true);
+      } catch (err) {
+        setMicError(
+          err instanceof Error
+            ? `Gagal mengaktifkan input audio RF: ${err.message}`
+            : 'Izin mikrofon / audio interface ditolak.'
+        );
+      }
+    }
+  };
+
+  const handleConnectSerial = async () => {
+    if (serialConnected) {
+      await engine.disconnectSerialRadio();
+      setSerialConnected(false);
+      setSerialStatusText(null);
+      return;
+    }
+    const ok = await engine.connectSerialRadio(9600, (line) => {
+      setSerialStatusText(line);
+      const packet: OfflineRfMessage = {
+        id: `ser-${Date.now()}`,
+        freqMhz: tunedFreqRef.current,
+        senderCallsign: 'Radio Serial USB',
+        kind: 'serial',
+        content: line,
+        rssiDbm: -52,
+        timestamp: Date.now(),
+      };
+      setRfMessages((prev) => [packet, ...prev].slice(0, 80));
+      onArchiveRfPacket(packet);
+    });
+    if (ok) {
+      setSerialConnected(true);
+      setSerialStatusText(`Terhubung pada ${tunedFreqMhz} MHz (9600 bps)`);
+    } else {
+      setSerialStatusText('Port serial tidak dipilih atau Web Serial tidak didukung browser ini.');
+    }
+  };
+
+  const handleTuneManual = (e: React.FormEvent) => {
+    e.preventDefault();
+    const num = Number(customFreqInput);
+    if (!Number.isFinite(num) || num < 100 || num > 999) return;
+    const formatted = num.toFixed(5);
+    setTunedFreqMhz(formatted);
+    setIsScanning(false);
+    if (serialConnected) {
+      engine.writeSerialCommand(`AT+FREQ=${formatted}\n`);
+    }
+  };
+
+  const handleSendRfMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!txText.trim()) return;
+    const pkt = await engine.transmitFskAcousticAndMesh({
+      freqMhz: tunedFreqMhz,
+      callsign,
+      text: txText.trim(),
+      playAcousticFsk,
+    });
+    setRfMessages((prev) => [pkt, ...prev].slice(0, 80));
+    onArchiveRfPacket(pkt);
+    setTxText('');
+  };
+
+  const activeSignalsList = (Object.values(detectedSignals) as DetectedRfSignal[]).sort(
+    (a, b) => Number(b.activeNow) - Number(a.activeNow) || b.lastSeenAt - a.lastSeenAt
+  );
+
+  const squelchOpen = rfMonitorMic && liveDbFs > squelchDb;
+
+  return (
+    <div className="max-w-5xl mx-auto w-full p-4 sm:p-6 space-y-5">
+      {/* Header Status Mode Offline & Frekuensi RF */}
+      <div className="p-4 sm:p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-lg border border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 flex items-center justify-center shrink-0">
+            <Waves className="w-5 h-5 text-amber-600 dark:text-amber-400" />
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                Pemindai & Radio Frekuensi Offline
+              </h1>
+              <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                · {isOffline ? 'Mode Offline Aktif' : 'Siap Bekerja Offline'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Pindai spektrum, deteksi frekuensi aktif (Mesh Offline / Input Audio Radio / USB Serial TNC), dan berinteraksi langsung tanpa koneksi internet.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleToggleMicMonitor}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+              rfMonitorMic
+                ? 'border-emerald-500 bg-emerald-50 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300'
+                : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {rfMonitorMic ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+            <span>{rfMonitorMic ? 'Detektor Audio Aktif' : 'Aktifkan Detektor Audio'}</span>
+          </button>
+
+          {engine.isSerialSupported() && (
+            <button
+              type="button"
+              onClick={handleConnectSerial}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                serialConnected
+                  ? 'border-sky-500 bg-sky-50 text-sky-800 dark:bg-sky-500/15 dark:text-sky-300'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Usb className="w-3.5 h-3.5" />
+              <span>{serialConnected ? 'Putus Radio USB' : 'Radio Serial USB'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {micError && (
+        <div className="px-4 py-2.5 rounded-lg border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300">
+          {micError}
+        </div>
+      )}
+
+      {serialStatusText && (
+        <div className="px-4 py-2 rounded-lg border border-sky-200 dark:border-sky-500/30 bg-sky-50/70 dark:bg-sky-500/10 text-xs font-mono text-sky-800 dark:text-sky-300">
+          [Serial USB] {serialStatusText}
+        </div>
+      )}
+
+      {/* Tuner Frekuensi & Spektrum Real-Time */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-7 p-4 sm:p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">Frekuensi Terpilih</div>
+              <div className="text-2xl sm:text-3xl font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                {tunedFreqMhz}{' '}
+                <span className="text-xs font-normal text-slate-400 uppercase">MHz</span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIsScanning((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                  isScanning
+                    ? 'bg-rose-600 text-white hover:bg-rose-700'
+                    : 'bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 hover:opacity-90'
+                }`}
+              >
+                {isScanning ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                <span>{isScanning ? 'Hentikan Pindai' : 'Pindai Frekuensi'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setBeaconActive((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                  beaconActive
+                    ? 'border-amber-500 bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+                title="Pancarkan sinyal pembawa offline agar pemindai lain dapat mendeteksi frekuensi ini"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>{beaconActive ? 'Beacon Aktif' : 'Pancarkan Beacon'}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Live Spectrum Analyzer */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              <span>
+                Squelch: {squelchOpen ? 'TERBUKA (Sinyal Masuk)' : 'Tertutup'} · {liveDbFs} dBFS
+              </span>
+              <span>Puncak Audio: {livePeakHz > 0 ? `${livePeakHz} Hz` : '-'}</span>
+            </div>
+            <canvas
+              ref={canvasRef}
+              width={640}
+              height={88}
+              className="w-full h-[88px] rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950"
+            />
+          </div>
+
+          {/* Kontrol Band, Manual Frequency & Squelch */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                Pita Frekuensi Radio
+              </label>
+              <div className="flex items-center gap-1 p-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950">
+                {[
+                  { id: 'pmr446' as RfBandId, label: 'PMR446' },
+                  { id: 'ism433' as RfBandId, label: 'ISM 433' },
+                  { id: 'vhf144' as RfBandId, label: 'VHF 144' },
+                ].map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setSelectedBand(b.id)}
+                    className={`flex-1 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                      selectedBand === b.id
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {b.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <form onSubmit={handleTuneManual}>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                Setel Frekuensi Manual (MHz)
+              </label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={customFreqInput}
+                  onChange={(e) => setCustomFreqInput(e.target.value)}
+                  className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  Tala
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                Ambang Squelch:
+              </span>
+              <input
+                type="range"
+                min={-75}
+                max={-15}
+                value={squelchDb}
+                onChange={(e) => setSquelchDb(Number(e.target.value))}
+                className="flex-1 accent-amber-600"
+              />
+              <span className="font-mono tabular-nums w-14 text-right text-slate-700 dark:text-slate-200">
+                {squelchDb} dB
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-500 dark:text-slate-400">Kecepatan Pindai:</span>
+              <select
+                value={scanSpeedMs}
+                onChange={(e) => setScanSpeedMs(Number(e.target.value))}
+                className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+              >
+                <option value={130}>Cepat (130 ms)</option>
+                <option value={220}>Normal (220 ms)</option>
+                <option value={450}>Teliti (450 ms)</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Grid Saluran Band Terpilih */}
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-2">
+              Daftar Kanal Pita {selectedBand.toUpperCase()}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              {bandChannels.map((ch) => {
+                const isTuned = ch.freqMhz === tunedFreqMhz;
+                const sig = detectedSignals[ch.freqMhz];
+                return (
+                  <button
+                    key={ch.freqMhz}
+                    type="button"
+                    onClick={() => {
+                      setTunedFreqMhz(ch.freqMhz);
+                      setCustomFreqInput(ch.freqMhz);
+                      setIsScanning(false);
+                    }}
+                    className={`p-2 rounded-lg border text-left transition-colors ${
+                      isTuned
+                        ? 'border-amber-500 bg-amber-50/70 dark:bg-amber-500/15'
+                        : sig?.activeNow
+                        ? 'border-emerald-400 dark:border-emerald-500/60 bg-emerald-50/50 dark:bg-emerald-500/10'
+                        : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200 truncate">
+                        {ch.label}
+                      </span>
+                      {sig?.activeNow && (
+                        <Signal className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      )}
+                    </div>
+                    <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
+                      {ch.freqMhz}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Kolom Kanan: Frekuensi Aktif Terdeteksi + Interaksi RF */}
+        <div className="lg:col-span-5 flex flex-col gap-5">
+          {/* Frekuensi Aktif Terdeteksi */}
+          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-2">
+                <Search className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Frekuensi Aktif Terdeteksi ({activeSignalsList.length})
+                </h2>
+              </div>
+              <WifiOff className="w-3.5 h-3.5 text-slate-400" />
+            </div>
+
+            {activeSignalsList.length === 0 ? (
+              <div className="p-4 rounded-lg border border-dashed border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400">
+                Belum ada frekuensi aktif terdeteksi. Jalankan <strong>Pindai Frekuensi</strong>, aktifkan <strong>Detektor Audio</strong>, atau pancarkan <strong>Beacon</strong> dari jendela/perangkat lain.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-52 overflow-y-auto">
+                {activeSignalsList.map((sig) => (
+                  <div
+                    key={sig.freqMhz}
+                    className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs">
+                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                          {sig.freqMhz} MHz
+                        </span>
+                        <span className="text-slate-400">·</span>
+                        <span
+                          className={
+                            sig.activeNow
+                              ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }
+                        >
+                          {sig.activeNow ? 'Aktif' : 'Terakhir Terdeteksi'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate font-mono tabular-nums">
+                        {sig.callsign || sig.label} · {sig.rssiDbm} dBm · {sig.source}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTunedFreqMhz(sig.freqMhz);
+                        setCustomFreqInput(sig.freqMhz);
+                        setIsScanning(false);
+                      }}
+                      className="px-2.5 py-1.5 text-xs font-semibold rounded-md bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 whitespace-nowrap shrink-0"
+                    >
+                      Interaksi
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Interaksi & Kirim Paket FSK / Pesan RF pada Frekuensi Terpilih */}
+          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex-1 flex flex-col">
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Interaksi Frekuensi {tunedFreqMhz} MHz
+              </h2>
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={playAcousticFsk}
+                  onChange={(e) => setPlayAcousticFsk(e.target.checked)}
+                  className="accent-amber-600 rounded"
+                />
+                <Volume2 className="w-3.5 h-3.5" />
+                <span>Nada AFSK</span>
+              </label>
+            </div>
+
+            <div className="flex-1 min-h-[140px] max-h-56 overflow-y-auto space-y-2 mb-3">
+              {rfMessages.length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400 py-6 text-center">
+                  Belum ada pertukaran sinyal pada frekuensi ini.
+                </p>
+              ) : (
+                rfMessages.map((m) => (
+                  <div
+                    key={m.id}
+                    className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60"
+                  >
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mb-0.5">
+                      <span className="font-sans font-semibold text-slate-800 dark:text-slate-200">
+                        {m.senderCallsign} · {m.freqMhz} MHz
+                      </span>
+                      <span>
+                        {new Date(m.timestamp).toLocaleTimeString('id-ID', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-700 dark:text-slate-200">{m.content}</p>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <form onSubmit={handleSendRfMessage} className="flex items-center gap-2">
+              <input
+                type="text"
+                value={txText}
+                onChange={(e) => setTxText(e.target.value)}
+                placeholder={`Kirim paket RF ke ${tunedFreqMhz} MHz...`}
+                className="flex-1 min-w-0 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+              <button
+                type="submit"
+                disabled={!txText.trim()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 disabled:opacity-40 whitespace-nowrap shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Pancarkan</span>
+              </button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

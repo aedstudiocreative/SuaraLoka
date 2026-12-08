@@ -1,0 +1,6 @@
+{
+  "name": "SuaraLoka Walkie-Talkie UDP",
+  "description": "Aplikasi walkie-talkie real-time latensi rendah via UDP jaringan lokal dengan kanal terenkripsi AES-256-GCM, pemisahan kanal audio, notifikasi panggilan terjadwal, mode gelap otomatis, dan arsip terindeks lokal.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

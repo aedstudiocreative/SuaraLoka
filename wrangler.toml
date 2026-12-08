@@ -1,0 +1,7 @@
+name = "suaraloka-walkie-talkie"
+compatibility_date = "2024-11-01"
+pages_build_output_dir = "dist"
+
+[vars]
+APP_NAME = "SuaraLoka Walkie-Talkie UDP"
+UDP_PORT = "41234"
