@@ -12,7 +12,11 @@ import {
   Database,
   Info,
   Waves,
+  RefreshCw,
+  LogOut,
 } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import type {
   AudioPanMode,
   Channel,
@@ -32,7 +36,7 @@ import {
   encryptAudioFrame,
   encryptText,
 } from './lib/crypto';
-import { indexArchiveEntry, initArchiveIndex } from './lib/localArchiveIndex';
+import { indexArchiveEntry, initArchiveIndex, rebuildLocalIndex } from './lib/localArchiveIndex';
 import {
   getNotificationPermission,
   registerNotificationWorker,
@@ -153,9 +157,17 @@ export default function App() {
   // Local IndexedDB Archive version counter
   const [archiveVersion, setArchiveVersion] = useState(0);
 
-  // Modals
+  // Modals & Pull-to-Refresh
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showThemeModal, setShowThemeModal] = useState(false);
+  const [showExitModal, setShowExitModal] = useState(false);
+  const [appExited, setAppExited] = useState(false);
+
+  const [pullDistance, setPullDistance] = useState(0);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const touchStartYRef = useRef<number | null>(null);
+  const pullEligibleRef = useRef<boolean>(false);
+  const mainContainerRef = useRef<HTMLElement | null>(null);
 
   // Automatic Local-Time Dark Mode
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -758,6 +770,153 @@ export default function App() {
     [members, selfId]
   );
 
+  const handlePullRefresh = useCallback(async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await Promise.all([
+        fetch('/api/network-info')
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data) {
+              if (Array.isArray(data.lanUrls)) setLanUrls(data.lanUrls);
+              if (data.udp) setUdpTelemetry(data.udp);
+            }
+          })
+          .catch(() => {}),
+        rebuildLocalIndex().then(() => setArchiveVersion((v) => v + 1)),
+      ]);
+      sendWsJson({ type: 'telemetry:ping', clientTs: Date.now() });
+    } finally {
+      setTimeout(() => {
+        setIsRefreshing(false);
+        setPullDistance(0);
+      }, 350);
+    }
+  }, [isRefreshing, sendWsJson]);
+
+  const handleTouchStartMain = useCallback(
+    (e: React.TouchEvent<HTMLElement>) => {
+      if (isRefreshing || e.touches.length !== 1) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest('button, input, textarea, select, canvas, [role="slider"]')
+      ) {
+        pullEligibleRef.current = false;
+        return;
+      }
+      // Check if window and nearest scrollable parent are at top
+      const scrollable = target?.closest('.overflow-y-auto') as HTMLElement | null;
+      const atTop = scrollable ? scrollable.scrollTop <= 0 : window.scrollY <= 0;
+      if (atTop) {
+        pullEligibleRef.current = true;
+        touchStartYRef.current = e.touches[0].clientY;
+      } else {
+        pullEligibleRef.current = false;
+      }
+    },
+    [isRefreshing]
+  );
+
+  const handleTouchMoveMain = useCallback((e: React.TouchEvent<HTMLElement>) => {
+    if (!pullEligibleRef.current || touchStartYRef.current === null) return;
+    const dy = e.touches[0].clientY - touchStartYRef.current;
+    if (dy > 0) {
+      setPullDistance(Math.min(104, dy * 0.55));
+    } else {
+      pullEligibleRef.current = false;
+      setPullDistance(0);
+    }
+  }, []);
+
+  const handleTouchEndMain = useCallback(() => {
+    if (!pullEligibleRef.current) return;
+    pullEligibleRef.current = false;
+    touchStartYRef.current = null;
+    if (pullDistance >= 64) {
+      setPullDistance(52);
+      handlePullRefresh();
+    } else {
+      setPullDistance(0);
+    }
+  }, [pullDistance, handlePullRefresh]);
+
+  // Back Button Handling (Native Capacitor Android + Mobile/Browser Back Guard)
+  const stateRefs = useRef({
+    showCreateModal,
+    showThemeModal,
+    showExitModal,
+    activeTab,
+  });
+  stateRefs.current = { showCreateModal, showThemeModal, showExitModal, activeTab };
+
+  useEffect(() => {
+    const handleBackAction = () => {
+      const s = stateRefs.current;
+      if (s.showCreateModal) {
+        setShowCreateModal(false);
+        return;
+      }
+      if (s.showThemeModal) {
+        setShowThemeModal(false);
+        return;
+      }
+      if (s.showExitModal) {
+        setShowExitModal(false);
+        return;
+      }
+      if (s.activeTab !== 'console') {
+        setActiveTab('console');
+        return;
+      }
+      setShowExitModal(true);
+    };
+
+    let removeCapListener: (() => void) | null = null;
+    if (Capacitor.isNativePlatform()) {
+      CapacitorApp.addListener('backButton', () => {
+        handleBackAction();
+      }).then((handle) => {
+        removeCapListener = () => {
+          handle.remove();
+        };
+      });
+    }
+
+    // Browser history guard for mobile web / PWA back button
+    try {
+      window.history.pushState({ suaralokaGuard: true }, '');
+    } catch {
+      // Abaikan jika history API dibatasi
+    }
+
+    const onPopState = () => {
+      handleBackAction();
+      try {
+        window.history.pushState({ suaralokaGuard: true }, '');
+      } catch {
+        // Abaikan
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      removeCapListener?.();
+    };
+  }, []);
+
+  const confirmExitApp = useCallback(() => {
+    setShowExitModal(false);
+    audioEngine.dispose();
+    wsRef.current?.close();
+    if (Capacitor.isNativePlatform()) {
+      CapacitorApp.exitApp();
+      return;
+    }
+    setAppExited(true);
+  }, [audioEngine]);
+
   const tabTitleMap: Record<ActiveTab, string> = {
     console: activeChannel ? `${activeChannel.name} · ${activeChannel.frequencyMhz} MHz` : 'Konsol PTT',
     splitter: `Pemisahan Kanal Audio · ${splitConfigs.length} jalur aktif`,
@@ -881,8 +1040,39 @@ export default function App() {
         </div>
       )}
 
-      {/* Workspace Body with bottom clearance for global copyright bar + fixed Bottom Nav */}
-      <main className="flex-1 flex flex-col min-h-0 pb-24">
+      {/* Workspace Body with Pull-to-Refresh and bottom clearance for global copyright bar + fixed Bottom Nav */}
+      <main
+        ref={mainContainerRef}
+        onTouchStart={handleTouchStartMain}
+        onTouchMove={handleTouchMoveMain}
+        onTouchEnd={handleTouchEndMain}
+        className="flex-1 flex flex-col min-h-0 pb-24 relative"
+      >
+        {/* Pull-to-Refresh Indicator */}
+        {(pullDistance > 6 || isRefreshing) && (
+          <div
+            className="flex items-center justify-center gap-2 overflow-hidden bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 transition-[height] duration-150 shrink-0"
+            style={{ height: `${isRefreshing ? 44 : Math.round(pullDistance)}px` }}
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 text-amber-600 dark:text-amber-400 ${
+                isRefreshing ? 'animate-spin' : ''
+              }`}
+              style={
+                !isRefreshing
+                  ? { transform: `rotate(${Math.min(180, pullDistance * 2.5)}deg)` }
+                  : undefined
+              }
+            />
+            <span>
+              {isRefreshing
+                ? 'Menyegarkan koneksi & indeks...'
+                : pullDistance >= 64
+                ? 'Lepas untuk menyegarkan'
+                : 'Tarik untuk menyegarkan'}
+            </span>
+          </div>
+        )}
         {activeTab === 'console' && activeChannel && (
           <div className="flex-1 flex flex-col lg:flex-row min-h-0 lg:h-[calc(100vh-8.75rem)] lg:overflow-hidden">
             <ChannelSidebar
@@ -1074,6 +1264,76 @@ export default function App() {
           setDarkEndHour(e);
         }}
       />
+
+      {/* Dialog Konfirmasi Keluar Aplikasi */}
+      {showExitModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="exit-dialog-title"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[1px] flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-sm rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 flex items-center justify-center shrink-0">
+                <LogOut className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+              </div>
+              <div>
+                <h2
+                  id="exit-dialog-title"
+                  className="text-base font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  Keluar dari SuaraLoka?
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                  Koneksi suara UDP lokal dan pemantauan kanal aktif akan dihentikan. Apakah Anda yakin ingin keluar dari aplikasi?
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowExitModal(false)}
+                className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={confirmExitApp}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700"
+              >
+                Keluar Aplikasi
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Layar Selesai saat keluar di browser */}
+      {appExited && (
+        <div className="fixed inset-0 z-50 bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
+          <div className="max-w-sm w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 text-center space-y-3">
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+              Sesi SuaraLoka Dihentikan
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Anda telah keluar dari aplikasi walkie-talkie. Anda dapat menutup tab ini atau membuka kembali aplikasi.
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950"
+            >
+              Buka Kembali
+            </button>
+            <p className="pt-2 text-[11px] text-slate-500 dark:text-slate-400">
+              Copyright @ 2026 | Aed Studio Creative
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

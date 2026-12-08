@@ -12,7 +12,6 @@ import {
   ShieldCheck,
   Wifi,
   Waves,
-  Download,
 } from 'lucide-react';
 
 type InfoSection = 'usage' | 'terms';
@@ -104,43 +103,32 @@ export const AppInfoView: React.FC = () => {
           </div>
         </div>
 
-        {/* Segmented Control: Cara Penggunaan / S&K + Unduh Paket Cloudflare */}
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-1 p-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 w-fit">
-            <button
-              type="button"
-              onClick={() => setSection('usage')}
-              className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                section === 'usage'
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              <BookOpen className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-              <span>Cara Penggunaan</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setSection('terms')}
-              className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                section === 'terms'
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              <FileText className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-              <span>Syarat & Ketentuan (S&K)</span>
-            </button>
-          </div>
-
-          <a
-            href="/suaraloka-cloudflare-deploy.zip"
-            download="suaraloka-cloudflare-deploy.zip"
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 text-white dark:bg-amber-500 dark:text-slate-950 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+        {/* Segmented Control: Cara Penggunaan / S&K */}
+        <div className="mt-5 flex items-center gap-1 p-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 w-fit">
+          <button
+            type="button"
+            onClick={() => setSection('usage')}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              section === 'usage'
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
           >
-            <Download className="w-4 h-4" />
-            <span>Unduh Paket Cloudflare (.zip)</span>
-          </a>
+            <BookOpen className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+            <span>Cara Penggunaan</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('terms')}
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+              section === 'terms'
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            <FileText className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+            <span>Syarat & Ketentuan (S&K)</span>
+          </button>
         </div>
       </div>
 

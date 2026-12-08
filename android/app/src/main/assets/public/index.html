@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SuaraLoka — Walkie-Talkie Jaringan Lokal UDP</title>
+    <meta
+      name="description"
+      content="Aplikasi walkie-talkie real-time latensi rendah via UDP jaringan lokal dengan kanal terenkripsi AES-256-GCM, pemisahan kanal audio, notifikasi panggilan terjadwal, mode gelap otomatis, dan arsip terindeks lokal."
+    />
+    <meta property="og:title" content="SuaraLoka — Walkie-Talkie Jaringan Lokal UDP" />
+    <meta
+      property="og:description"
+      content="Komunikasi suara real-time jaringan lokal berbasis UDP dengan enkripsi grup, pemisahan kanal audio, notifikasi panggilan terjadwal, dan arsip indeks lokal."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem('suaraloka_theme_mode') || 'auto';
+          var startHour = Number(localStorage.getItem('suaraloka_dark_start') || 18);
+          var endHour = Number(localStorage.getItem('suaraloka_dark_end') || 6);
+          var hour = new Date().getHours();
+          var isNight = startHour > endHour ? (hour >= startHour || hour < endHour) : (hour >= startHour && hour < endHour);
+          var shouldDark = mode === 'dark' || (mode === 'auto' && isNight);
+          if (shouldDark) document.documentElement.classList.add('dark');
+          else document.documentElement.classList.remove('dark');
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-DRCDiJSc.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-RMFsHaQS.css">
+  </head>
+  <body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased selection:bg-amber-500/20 selection:text-amber-700 dark:selection:text-amber-300">
+    <div id="root"></div>
+  </body>
+</html>
