@@ -12,7 +12,7 @@ export interface DetectedRfSignal {
   label: string;
   rssiDbm: number;
   snrDb: number;
-  source: 'RF Audio/Mic' | 'Offline Mesh' | 'Serial USB';
+  source: 'RF Audio/Mic' | 'Offline Mesh' | 'Serial USB' | 'Bluetooth BLE' | 'Gateway HT';
   modulation: string;
   callsign?: string;
   lastSeenAt: number;
@@ -23,10 +23,16 @@ export interface OfflineRfMessage {
   id: string;
   freqMhz: string;
   senderCallsign: string;
-  kind: 'beacon' | 'text' | 'voice' | 'serial';
+  kind: 'beacon' | 'text' | 'voice' | 'serial' | 'bluetooth';
   content: string;
   rssiDbm: number;
   timestamp: number;
+}
+
+export interface AudioDeviceOption {
+  deviceId: string;
+  label: string;
+  kind: 'audioinput' | 'audiooutput';
 }
 
 export const RF_BAND_CHANNELS: RfFrequencyChannel[] = [
@@ -54,21 +60,70 @@ export const RF_BAND_CHANNELS: RfFrequencyChannel[] = [
 interface SerialPortLike {
   open: (options: { baudRate: number }) => Promise<void>;
   close: () => Promise<void>;
+  setSignals?: (signals: { requestToSend?: boolean; dataTerminalReady?: boolean }) => Promise<void>;
   readable?: ReadableStream<Uint8Array>;
   writable?: WritableStream<Uint8Array>;
 }
+
+interface BluetoothCharacteristicLike {
+  value?: DataView;
+  writeValue: (data: BufferSource) => Promise<void>;
+  startNotifications: () => Promise<BluetoothCharacteristicLike>;
+  addEventListener: (type: string, listener: (ev: Event) => void) => void;
+}
+
+interface BluetoothServiceLike {
+  getCharacteristic: (uuid: string) => Promise<BluetoothCharacteristicLike>;
+}
+
+interface BluetoothDeviceLike {
+  name?: string;
+  gatt?: {
+    connected: boolean;
+    connect: () => Promise<{
+      getPrimaryService: (uuid: string) => Promise<BluetoothServiceLike>;
+    }>;
+    disconnect: () => void;
+  };
+  addEventListener?: (type: string, listener: () => void) => void;
+}
+
+const TARGET_SAMPLE_RATE = 16000;
+const FRAME_SAMPLES = 512;
 
 export class OfflineRadioEngine {
   private bc: BroadcastChannel | null = null;
   private ctx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
+  private micSource: MediaStreamAudioSourceNode | null = null;
   private analyser: AnalyserNode | null = null;
+  private rxMonitorGain: GainNode | null = null;
+  private rxProcessor: ScriptProcessorNode | null = null;
+
+  // HT Cable TX PTT nodes (Method 1)
+  private htCablePttStream: MediaStream | null = null;
+  private htCablePttSource: MediaStreamAudioSourceNode | null = null;
+  private htCablePttGain: GainNode | null = null;
+  private htCablePttActive = false;
+
+  // Custom output audio routing (Method 1 & 3)
+  private outputDestNode: MediaStreamAudioDestinationNode | null = null;
+  private outputAudioEl: HTMLAudioElement | null = null;
+  private selectedOutputDeviceId = '';
+
+  // Method 2: USB Serial & Bluetooth BLE
   private serialPort: SerialPortLike | null = null;
   private serialReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private btDevice: BluetoothDeviceLike | null = null;
+  private btTxChar: BluetoothCharacteristicLike | null = null;
+
   private peerId = `rf-${Math.random().toString(36).slice(2, 8)}`;
 
   private onPacketCb: ((packet: OfflineRfMessage) => void) | null = null;
   private onCarrierCb: ((freqMhz: string, callsign: string, rssiDbm: number) => void) | null = null;
+  private onRxPcmCb: ((pcmInt16: Int16Array, sampleRate: number) => void) | null = null;
+  private nextHtTxPlayTime = 0;
+  private lastHtWakeAt = 0;
 
   constructor() {
     if (typeof BroadcastChannel !== 'undefined') {
@@ -109,6 +164,10 @@ export class OfflineRadioEngine {
     this.onCarrierCb = onCarrier;
   }
 
+  public setRxPcmCallback(cb: ((pcmInt16: Int16Array, sampleRate: number) => void) | null) {
+    this.onRxPcmCb = cb;
+  }
+
   private async ensureAudioContext(): Promise<AudioContext> {
     if (!this.ctx) {
       const AudioCtx =
@@ -122,32 +181,263 @@ export class OfflineRadioEngine {
     return this.ctx;
   }
 
-  public async startAudioRfMonitor(): Promise<void> {
-    const ctx = await this.ensureAudioContext();
-    if (!this.micStream) {
-      this.micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
-      });
+  private async getOutputSinkNode(ctx: AudioContext): Promise<AudioNode> {
+    if (!this.selectedOutputDeviceId) {
+      return ctx.destination;
     }
-    if (!this.analyser) {
-      const source = ctx.createMediaStreamSource(this.micStream);
-      this.analyser = ctx.createAnalyser();
-      this.analyser.fftSize = 2048;
-      this.analyser.smoothingTimeConstant = 0.45;
-      source.connect(this.analyser);
+    if (!this.outputDestNode) {
+      this.outputDestNode = ctx.createMediaStreamDestination();
+      const audio = new Audio();
+      audio.srcObject = this.outputDestNode.stream;
+      audio.autoplay = true;
+      const sinkEl = audio as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+      if (typeof sinkEl.setSinkId === 'function') {
+        try {
+          await sinkEl.setSinkId(this.selectedOutputDeviceId);
+        } catch {
+          return ctx.destination;
+        }
+      }
+      audio.play().catch(() => {});
+      this.outputAudioEl = audio;
+    }
+    return this.outputDestNode;
+  }
+
+  public async setOutputDevice(deviceId: string): Promise<void> {
+    this.selectedOutputDeviceId = deviceId;
+    if (this.outputAudioEl) {
+      const sinkEl = this.outputAudioEl as HTMLAudioElement & {
+        setSinkId?: (id: string) => Promise<void>;
+      };
+      if (typeof sinkEl.setSinkId === 'function' && deviceId) {
+        try {
+          await sinkEl.setSinkId(deviceId);
+        } catch {
+          // Fallback ke output bawaan
+        }
+      }
+    }
+  }
+
+  public async listAudioDevices(): Promise<AudioDeviceOption[]> {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      return devices
+        .filter((d) => d.kind === 'audioinput' || d.kind === 'audiooutput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          kind: d.kind as 'audioinput' | 'audiooutput',
+          label:
+            d.label ||
+            (d.kind === 'audioinput' ? `Mikrofon / Line-In ${idx + 1}` : `Speaker / Audio Out ${idx + 1}`),
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  public async startAudioRfMonitor(options?: {
+    inputDeviceId?: string;
+    passthroughSpeaker?: boolean;
+  }): Promise<void> {
+    const ctx = await this.ensureAudioContext();
+    if (this.micStream) {
+      this.stopAudioRfMonitor();
+    }
+
+    const audioConstraints: MediaTrackConstraints = {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    };
+    if (options?.inputDeviceId) {
+      audioConstraints.deviceId = { exact: options.inputDeviceId };
+    }
+
+    this.micStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    this.micSource = ctx.createMediaStreamSource(this.micStream);
+    this.analyser = ctx.createAnalyser();
+    this.analyser.fftSize = 2048;
+    this.analyser.smoothingTimeConstant = 0.45;
+
+    this.rxMonitorGain = ctx.createGain();
+    this.rxMonitorGain.gain.value = options?.passthroughSpeaker ? 0.85 : 0;
+
+    // ScriptProcessor captures PCM for LAN Gateway RoIP forwarding when active
+    this.rxProcessor = ctx.createScriptProcessor(1024, 1, 1);
+    const silentSink = ctx.createGain();
+    silentSink.gain.value = 0;
+
+    this.micSource.connect(this.analyser);
+    this.analyser.connect(this.rxMonitorGain);
+    this.rxMonitorGain.connect(ctx.destination);
+
+    this.analyser.connect(this.rxProcessor);
+    this.rxProcessor.connect(silentSink);
+    silentSink.connect(ctx.destination);
+
+    let resampleBuffer: number[] = [];
+    this.rxProcessor.onaudioprocess = (ev) => {
+      if (!this.onRxPcmCb) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      const ratio = ctx.sampleRate / TARGET_SAMPLE_RATE;
+      for (let i = 0; i < input.length; i += ratio) {
+        const idx = Math.floor(i);
+        if (idx < input.length) resampleBuffer.push(input[idx]);
+      }
+      while (resampleBuffer.length >= FRAME_SAMPLES) {
+        const slice = resampleBuffer.slice(0, FRAME_SAMPLES);
+        resampleBuffer = resampleBuffer.slice(FRAME_SAMPLES);
+        const int16 = new Int16Array(FRAME_SAMPLES);
+        for (let j = 0; j < FRAME_SAMPLES; j++) {
+          const clamped = Math.max(-1, Math.min(1, slice[j]));
+          int16[j] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+        }
+        this.onRxPcmCb(int16, TARGET_SAMPLE_RATE);
+      }
+    };
+  }
+
+  public setSpeakerPassthrough(enabled: boolean) {
+    if (this.rxMonitorGain && this.ctx) {
+      this.rxMonitorGain.gain.setTargetAtTime(enabled ? 0.85 : 0, this.ctx.currentTime, 0.02);
     }
   }
 
   public stopAudioRfMonitor() {
+    if (this.rxProcessor) {
+      this.rxProcessor.disconnect();
+      this.rxProcessor = null;
+    }
+    if (this.rxMonitorGain) {
+      this.rxMonitorGain.disconnect();
+      this.rxMonitorGain = null;
+    }
+    if (this.micSource) {
+      this.micSource.disconnect();
+      this.micSource = null;
+    }
     if (this.micStream) {
       this.micStream.getTracks().forEach((t) => t.stop());
       this.micStream = null;
     }
     this.analyser = null;
+  }
+
+  // Method 1: Push-to-Talk directly into physical HT audio cable (VOX wake tone + mic voice + optional serial PTT)
+  public async startHtCablePtt(options: {
+    voxPreTone: boolean;
+    preToneMs: number;
+    micGain?: number;
+  }): Promise<void> {
+    if (this.htCablePttActive) return;
+    const ctx = await this.ensureAudioContext();
+    const sink = await this.getOutputSinkNode(ctx);
+
+    await this.setSerialPtt(true);
+
+    if (options.voxPreTone) {
+      const osc = ctx.createOscillator();
+      const toneGain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1180, ctx.currentTime);
+      toneGain.gain.setValueAtTime(0.22, ctx.currentTime);
+      osc.connect(toneGain);
+      toneGain.connect(sink);
+      const dur = Math.max(0.08, Math.min(0.45, options.preToneMs / 1000));
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + dur);
+    }
+
+    if (!this.htCablePttStream) {
+      this.htCablePttStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+    }
+
+    if (!this.htCablePttSource) {
+      this.htCablePttSource = ctx.createMediaStreamSource(this.htCablePttStream);
+      this.htCablePttGain = ctx.createGain();
+      this.htCablePttGain.gain.value = options.micGain ?? 1.0;
+      this.htCablePttSource.connect(this.htCablePttGain);
+      this.htCablePttGain.connect(sink);
+    } else if (this.htCablePttGain) {
+      this.htCablePttGain.gain.setTargetAtTime(options.micGain ?? 1.0, ctx.currentTime, 0.015);
+    }
+
+    this.htCablePttActive = true;
+  }
+
+  public async stopHtCablePtt(): Promise<void> {
+    if (!this.htCablePttActive) return;
+    this.htCablePttActive = false;
+    if (this.htCablePttGain && this.ctx) {
+      this.htCablePttGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.015);
+    }
+    if (this.htCablePttSource) {
+      this.htCablePttSource.disconnect();
+      this.htCablePttSource = null;
+    }
+    if (this.htCablePttGain) {
+      this.htCablePttGain.disconnect();
+      this.htCablePttGain = null;
+    }
+    if (this.htCablePttStream) {
+      this.htCablePttStream.getTracks().forEach((t) => t.stop());
+      this.htCablePttStream = null;
+    }
+    await this.setSerialPtt(false);
+  }
+
+  // Method 3: Play incoming LAN audio out to physical HT cable (with optional VOX wake tone)
+  public async playPcmToHtCable(
+    pcmBytes: Uint8Array,
+    sampleRate = TARGET_SAMPLE_RATE,
+    voxWakeTone = true
+  ): Promise<void> {
+    if (pcmBytes.byteLength < 2) return;
+    const ctx = await this.ensureAudioContext();
+    const sink = await this.getOutputSinkNode(ctx);
+
+    const nowMs = Date.now();
+    if (voxWakeTone && nowMs - this.lastHtWakeAt > 900) {
+      this.lastHtWakeAt = nowMs;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1180, ctx.currentTime);
+      g.gain.setValueAtTime(0.18, ctx.currentTime);
+      osc.connect(g);
+      g.connect(sink);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.14);
+      this.nextHtTxPlayTime = Math.max(this.nextHtTxPlayTime, ctx.currentTime + 0.15);
+    }
+
+    const sampleCount = Math.floor(pcmBytes.byteLength / 2);
+    const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, sampleCount * 2);
+    const buf = ctx.createBuffer(1, sampleCount, sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < sampleCount; i++) {
+      ch[i] = view.getInt16(i * 2, true) / 32768;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(sink);
+
+    const now = ctx.currentTime;
+    if (this.nextHtTxPlayTime < now) {
+      this.nextHtTxPlayTime = now + 0.012;
+    }
+    src.start(this.nextHtTxPlayTime);
+    this.nextHtTxPlayTime += buf.duration;
   }
 
   public sampleAudioSpectrum(): {
@@ -212,17 +502,15 @@ export class OfflineRadioEngine {
       timestamp: Date.now(),
     };
 
-    // 1. Offline BroadcastChannel mesh dispatch
     this.bc?.postMessage({
       type: 'rf:packet',
       senderId: this.peerId,
       packet,
     });
 
-    // 2. Real Web Serial Radio Hardware dispatch if connected
     await this.writeSerialCommand(`TX:${options.freqMhz}|${options.callsign}|${options.text}\n`);
+    await this.writeBluetoothText(`TX:${options.freqMhz}|${options.callsign}|${options.text}\n`);
 
-    // 3. Real AFSK 1200/2200 Hz acoustic audio burst if speaker/radio-mic coupling enabled
     if (options.playAcousticFsk) {
       await this.playAfskBurst(options.text);
     }
@@ -246,16 +534,17 @@ export class OfflineRadioEngine {
   private async playAfskBurst(text: string) {
     try {
       const ctx = await this.ensureAudioContext();
+      const sink = await this.getOutputSinkNode(ctx);
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = 'sine';
-      gain.gain.value = 0.08;
+      gain.gain.value = 0.14;
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(sink);
 
-      const bitDur = 0.018; // ~55 baud audible AFSK
+      const bitDur = 0.018;
       let t = ctx.currentTime;
-      const sampleChars = text.slice(0, 14);
+      const sampleChars = text.slice(0, 16);
       for (let i = 0; i < sampleChars.length; i++) {
         const code = sampleChars.charCodeAt(i);
         osc.frequency.setValueAtTime(code % 2 === 0 ? 1200 : 2200, t);
@@ -288,7 +577,7 @@ export class OfflineRadioEngine {
     }
   }
 
-  // Web Serial API for external USB Radio / TNC / LoRa transceiver
+  // Method 2A: Web Serial API for external USB Radio / SA818 / DRA818 / Arduino TNC
   public isSerialSupported(): boolean {
     return typeof navigator !== 'undefined' && 'serial' in navigator;
   }
@@ -335,6 +624,30 @@ export class OfflineRadioEngine {
     }
   }
 
+  public async setSerialPtt(active: boolean): Promise<void> {
+    if (!this.serialPort) return;
+    try {
+      if (typeof this.serialPort.setSignals === 'function') {
+        await this.serialPort.setSignals({
+          requestToSend: active,
+          dataTerminalReady: active,
+        });
+      }
+      await this.writeSerialCommand(active ? 'AT+PTT=1\r\n' : 'AT+PTT=0\r\n');
+    } catch {
+      // Abaikan jika adapter tidak mendukung sinyal RTS/DTR
+    }
+  }
+
+  public async tuneSerialFrequency(freqMhz: string, protocol: 'sa818' | 'at' = 'at'): Promise<void> {
+    const f4 = Number(freqMhz).toFixed(4);
+    if (protocol === 'sa818') {
+      await this.writeSerialCommand(`AT+DMOSETGROUP=0,${f4},${f4},0000,4,0000\r\n`);
+    } else {
+      await this.writeSerialCommand(`AT+FREQ=${freqMhz}\r\n`);
+    }
+  }
+
   public async writeSerialCommand(cmd: string) {
     if (!this.serialPort?.writable) return;
     try {
@@ -348,6 +661,7 @@ export class OfflineRadioEngine {
 
   public async disconnectSerialRadio() {
     try {
+      await this.setSerialPtt(false);
       await this.serialReader?.cancel();
       this.serialReader = null;
       await this.serialPort?.close();
@@ -357,9 +671,111 @@ export class OfflineRadioEngine {
     }
   }
 
+  // Method 2B: Web Bluetooth BLE GATT UART (Nordic UART / HM-10 / Mobilinkd BLE)
+  public isBluetoothSupported(): boolean {
+    return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
+  }
+
+  public async connectBluetoothTnc(
+    onLine: (line: string) => void,
+    onDisconnect?: () => void
+  ): Promise<{ ok: boolean; deviceName?: string }> {
+    if (!this.isBluetoothSupported()) return { ok: false };
+
+    const NUS_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const NUS_RX_CHAR = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+    const NUS_TX_CHAR = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+    const HM10_SERVICE = '0000ffe0-0000-1000-8000-00805f9b34fb';
+    const HM10_CHAR = '0000ffe1-0000-1000-8000-00805f9b34fb';
+
+    try {
+      const nav = navigator as unknown as {
+        bluetooth: {
+          requestDevice: (opts: {
+            acceptAllDevices?: boolean;
+            optionalServices?: string[];
+          }) => Promise<BluetoothDeviceLike>;
+        };
+      };
+
+      const device = await nav.bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: [NUS_SERVICE, HM10_SERVICE],
+      });
+
+      const server = await device.gatt?.connect();
+      if (!server) return { ok: false };
+
+      let txChar: BluetoothCharacteristicLike | null = null;
+      let rxNotifyChar: BluetoothCharacteristicLike | null = null;
+
+      try {
+        const nus = await server.getPrimaryService(NUS_SERVICE);
+        txChar = await nus.getCharacteristic(NUS_RX_CHAR);
+        rxNotifyChar = await nus.getCharacteristic(NUS_TX_CHAR);
+      } catch {
+        const hm10 = await server.getPrimaryService(HM10_SERVICE);
+        const rw = await hm10.getCharacteristic(HM10_CHAR);
+        txChar = rw;
+        rxNotifyChar = rw;
+      }
+
+      this.btDevice = device;
+      this.btTxChar = txChar;
+
+      if (rxNotifyChar) {
+        const decoder = new TextDecoder();
+        await rxNotifyChar.startNotifications();
+        rxNotifyChar.addEventListener('characteristicvaluechanged', (ev: Event) => {
+          const target = ev.target as unknown as BluetoothCharacteristicLike;
+          if (target.value) {
+            const text = decoder.decode(target.value).trim();
+            if (text) onLine(text);
+          }
+        });
+      }
+
+      device.addEventListener?.('gattserverdisconnected', () => {
+        this.btTxChar = null;
+        onDisconnect?.();
+      });
+
+      return { ok: true, deviceName: device.name || 'BLE TNC/HT' };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  public async writeBluetoothText(cmd: string): Promise<void> {
+    if (!this.btTxChar) return;
+    try {
+      const bytes = new TextEncoder().encode(cmd);
+      await this.btTxChar.writeValue(bytes);
+    } catch {
+      // Abaikan jika karakteristik tidak mendukung tulis
+    }
+  }
+
+  public disconnectBluetoothTnc() {
+    try {
+      this.btDevice?.gatt?.disconnect();
+    } catch {
+      // Abaikan
+    }
+    this.btDevice = null;
+    this.btTxChar = null;
+  }
+
   public dispose() {
+    this.stopHtCablePtt();
     this.stopAudioRfMonitor();
     this.disconnectSerialRadio();
+    this.disconnectBluetoothTnc();
+    if (this.outputAudioEl) {
+      this.outputAudioEl.pause();
+      this.outputAudioEl.srcObject = null;
+      this.outputAudioEl = null;
+    }
     this.bc?.close();
   }
 }

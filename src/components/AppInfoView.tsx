@@ -52,8 +52,8 @@ export const AppInfoView: React.FC = () => {
     },
     {
       icon: Waves,
-      title: '7. Mode Offline & Pemindai Frekuensi Radio (Radio RF)',
-      desc: 'Saat tidak ada jaringan internet atau server, buka tab Radio RF untuk memindai pita frekuensi (PMR446, ISM 433, VHF 144), mendeteksi sinyal aktif lewat Detektor Audio / Mesh Offline / Radio Serial USB, dan berinteraksi langsung.',
+      title: '7. Mode Offline RF & Integrasi HT Fisik (3 Metode)',
+      desc: 'Buka tab Radio RF untuk memindai pita frekuensi (PMR446, ISM 433, VHF 144) secara offline maupun menghubungkan HT fisik melalui 3 metode: (1) Kabel Audio + VOX PTT dua arah, (2) USB Serial / Bluetooth BLE untuk TNC atau modul SA818/DRA818, dan (3) Gateway LAN (RoIP) agar seluruh perangkat Wi-Fi dapat berbicara langsung ke HT fisik.',
     },
   ];
 

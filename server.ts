@@ -12,6 +12,7 @@ import type {
   Channel,
   ChannelMember,
   DispatchMessage,
+  HtGatewayNode,
   MemberStatus,
   ScheduledCall,
   UdpTelemetry,
@@ -137,7 +138,12 @@ interface ClientSession {
 }
 
 const clients = new Map<string, ClientSession>();
+const htGateways = new Map<string, HtGatewayNode>();
 const seenUdpPackets = new Map<string, number>();
+
+function getAllGateways(): HtGatewayNode[] {
+  return Array.from(htGateways.values());
+}
 
 const udpTelemetry: UdpTelemetry = {
   boundPort: UDP_PORT,
@@ -332,6 +338,7 @@ async function startServer() {
       udp: udpTelemetry,
       lanUrls: udpTelemetry.localLanIps.map((ip) => `http://${ip}:${PORT}`),
       connectedPeers: clients.size,
+      htGateways: getAllGateways(),
     });
   });
 
@@ -374,6 +381,7 @@ async function startServer() {
         members: getAllMembers(),
         messages: state.messages.slice(-120),
         scheduledCalls: state.scheduledCalls,
+        htGateways: getAllGateways(),
         udpTelemetry,
       })
     );
@@ -580,6 +588,58 @@ async function startServer() {
           return;
         }
 
+        if (type === 'gateway:register') {
+          const channelId = sanitizeText(event.channelId, 64);
+          const ch = state.channels.find((c) => c.id === channelId);
+          if (!ch) return;
+
+          const gatewayName = sanitizeText(event.gatewayName, 48) || `Gateway ${session.member.callsign}`;
+          const rawFreq = Number(event.frequencyMhz);
+          const frequencyMhz =
+            Number.isFinite(rawFreq) && rawFreq >= 100 && rawFreq <= 999
+              ? rawFreq.toFixed(5)
+              : ch.frequencyMhz;
+          const bridgeMode = ['audio-vox', 'usb-serial', 'hybrid'].includes(String(event.bridgeMode))
+            ? (event.bridgeMode as HtGatewayNode['bridgeMode'])
+            : 'audio-vox';
+
+          const gateway: HtGatewayNode = {
+            id: `gw-${session.member.id}`,
+            hostMemberId: session.member.id,
+            hostCallsign: session.member.callsign,
+            gatewayName,
+            channelId: ch.id,
+            channelName: ch.name,
+            frequencyMhz,
+            bridgeMode,
+            htState: 'idle',
+            connectedAt: Date.now(),
+            lastHeartbeatAt: Date.now(),
+          };
+          htGateways.set(session.member.id, gateway);
+          broadcastJson({ type: 'gateway:update', htGateways: getAllGateways() });
+          return;
+        }
+
+        if (type === 'gateway:state') {
+          const existing = htGateways.get(session.member.id);
+          if (!existing) return;
+          const nextState = String(event.htState);
+          if (['idle', 'rx-from-ht', 'tx-to-ht'].includes(nextState)) {
+            existing.htState = nextState as HtGatewayNode['htState'];
+          }
+          existing.lastHeartbeatAt = Date.now();
+          broadcastJson({ type: 'gateway:update', htGateways: getAllGateways() });
+          return;
+        }
+
+        if (type === 'gateway:unregister') {
+          if (htGateways.delete(session.member.id)) {
+            broadcastJson({ type: 'gateway:update', htGateways: getAllGateways() });
+          }
+          return;
+        }
+
         if (type === 'telemetry:ping') {
           ws.send(JSON.stringify({ type: 'telemetry:update', udpTelemetry, clientTs: event.clientTs }));
         }
@@ -590,6 +650,9 @@ async function startServer() {
 
     ws.on('close', () => {
       clients.delete(memberId);
+      if (htGateways.delete(memberId)) {
+        broadcastJson({ type: 'gateway:update', htGateways: getAllGateways() });
+      }
       broadcastJson({
         type: 'presence:update',
         members: getAllMembers(),

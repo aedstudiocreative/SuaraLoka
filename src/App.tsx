@@ -22,6 +22,7 @@ import type {
   Channel,
   ChannelMember,
   DispatchMessage,
+  HtGatewayNode,
   MemberStatus,
   ScheduledCall,
   SplitChannelConfig,
@@ -107,7 +108,11 @@ export default function App() {
   const [members, setMembers] = useState<ChannelMember[]>([]);
   const [messages, setMessages] = useState<DispatchMessage[]>([]);
   const [scheduledCalls, setScheduledCalls] = useState<ScheduledCall[]>([]);
+  const [htGateways, setHtGateways] = useState<HtGatewayNode[]>([]);
   const [activeChannelId, setActiveChannelId] = useState<string>('ch-umum');
+  const gatewayAudioHandlerRef = useRef<
+    ((channelId: string, pcmBytes: Uint8Array, sampleRate: number) => void) | null
+  >(null);
 
   // Split Audio Mixer state
   const [splitConfigs, setSplitConfigs] = useState<SplitChannelConfig[]>([
@@ -226,6 +231,7 @@ export default function App() {
       .then((data) => {
         if (Array.isArray(data.lanUrls)) setLanUrls(data.lanUrls);
         if (data.udp) setUdpTelemetry(data.udp);
+        if (Array.isArray(data.htGateways)) setHtGateways(data.htGateways);
       })
       .catch(() => {});
 
@@ -376,6 +382,7 @@ export default function App() {
             }
 
             audioEngine.playIncomingPcm(meta.channelId, audioBytes, meta.sampleRate);
+            gatewayAudioHandlerRef.current?.(meta.channelId, audioBytes, meta.sampleRate);
           } catch {
             // Abaikan frame audio tidak valid
           }
@@ -395,6 +402,9 @@ export default function App() {
             const initMsgs = (data.messages as DispatchMessage[]) || [];
             setMessages(initMsgs);
             setScheduledCalls((data.scheduledCalls as ScheduledCall[]) || []);
+            if (Array.isArray(data.htGateways)) {
+              setHtGateways(data.htGateways as HtGatewayNode[]);
+            }
             if (data.udpTelemetry) {
               setUdpTelemetry(data.udpTelemetry as UdpTelemetry);
             }
@@ -405,6 +415,8 @@ export default function App() {
             }
           } else if (type === 'presence:update') {
             setMembers((data.members as ChannelMember[]) || []);
+          } else if (type === 'gateway:update') {
+            setHtGateways((data.htGateways as HtGatewayNode[]) || []);
           } else if (type === 'channel:created') {
             const ch = data.channel as Channel;
             setChannels((prev) => (prev.some((c) => c.id === ch.id) ? prev : [...prev, ch]));
@@ -753,6 +765,49 @@ export default function App() {
       }
     },
     [sendWsJson]
+  );
+
+  const handleForwardHtPcmToLan = useCallback(
+    async (channelId: string, pcmInt16: Int16Array, sampleRate: number) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+      const ch = channelsRef.current.find((c) => c.id === channelId);
+      const keyInfo = ch?.isEncrypted ? channelKeysRef.current.get(channelId) : undefined;
+      if (ch?.isEncrypted && !keyInfo) return;
+
+      const rawBytes = new Uint8Array(pcmInt16.buffer, pcmInt16.byteOffset, pcmInt16.byteLength);
+      let payloadBytes = rawBytes;
+      let encrypted = false;
+      let iv: string | undefined;
+
+      if (keyInfo) {
+        const enc = await encryptAudioFrame(keyInfo.key, rawBytes);
+        payloadBytes = enc.cipherBytes;
+        iv = enc.ivBase64;
+        encrypted = true;
+      }
+
+      txSeqRef.current += 1;
+      const metaBuf = new TextEncoder().encode(
+        JSON.stringify({
+          channelId,
+          seq: txSeqRef.current,
+          sentAt: Date.now(),
+          sampleRate,
+          encrypted,
+          iv,
+        })
+      );
+
+      const frame = new Uint8Array(3 + metaBuf.length + payloadBytes.length);
+      frame[0] = 0x01;
+      new DataView(frame.buffer).setUint16(1, metaBuf.length, false);
+      frame.set(metaBuf, 3);
+      frame.set(payloadBytes, 3 + metaBuf.length);
+      ws.send(frame.buffer);
+    },
+    []
   );
 
   const unlockedChannelIds = useMemo(() => {
@@ -1141,6 +1196,9 @@ export default function App() {
             <OfflineRadioView
               callsign={selfMember?.callsign || safeGetStorage('suaraloka_callsign') || 'Unit-Offline'}
               isOffline={isOffline}
+              wsConnected={wsConnected}
+              channels={channels}
+              htGateways={htGateways}
               onArchiveRfPacket={(pkt) => {
                 indexArchiveEntry({
                   id: pkt.id,
@@ -1152,6 +1210,21 @@ export default function App() {
                   isEncrypted: false,
                   timestamp: pkt.timestamp,
                 }).then(() => setArchiveVersion((v) => v + 1));
+              }}
+              onRegisterGateway={(payload) =>
+                sendWsJson({ type: 'gateway:register', ...payload })
+              }
+              onUnregisterGateway={() => sendWsJson({ type: 'gateway:unregister' })}
+              onGatewayStateChange={(htState) =>
+                sendWsJson({ type: 'gateway:state', htState })
+              }
+              onForwardHtPcmToLan={handleForwardHtPcmToLan}
+              onBindGatewayAudioSink={(handler) => {
+                gatewayAudioHandlerRef.current = handler;
+              }}
+              onJoinGatewayChannel={(chId) => {
+                handleSelectChannel(chId);
+                setActiveTab('console');
               }}
             />
           </div>

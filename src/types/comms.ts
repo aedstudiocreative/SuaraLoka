@@ -90,3 +90,20 @@ export interface LocalArchiveEntry {
   udpSeq?: number;
   timestamp: number;
 }
+
+export type HtConnectionMethod = 'audio-vox' | 'usb-bluetooth' | 'lan-gateway';
+
+export interface HtGatewayNode {
+  id: string;
+  hostMemberId: string;
+  hostCallsign: string;
+  gatewayName: string;
+  channelId: string;
+  channelName: string;
+  frequencyMhz: string;
+  bridgeMode: 'audio-vox' | 'usb-serial' | 'hybrid';
+  htState: 'idle' | 'rx-from-ht' | 'tx-to-ht';
+  connectedAt: number;
+  lastHeartbeatAt: number;
+}
+
